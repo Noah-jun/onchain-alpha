@@ -96,3 +96,74 @@ export function aggregateHours(points: HistoryPoint[], hours: number): HistoryPo
 function numberOrUndefined(value: number | undefined): number | undefined {
   return typeof value === 'number' && Number.isFinite(value) ? value : undefined
 }
+
+/**
+ * 24h percent move from a last price and the price 24h earlier.
+ * Returns null when either price is missing or not a positive number.
+ */
+export function percentMove(last: number | null | undefined, previous: number | null | undefined): number | null {
+  if (typeof last !== 'number' || typeof previous !== 'number') return null
+  if (!Number.isFinite(last) || !Number.isFinite(previous) || last <= 0 || previous <= 0) return null
+  return ((last - previous) / previous) * 100
+}
+
+/** Close nearest to 24h before the last bar. Ignores a series that does not cover that window. */
+export function changeFromHistory(points: HistoryPoint[], last: number): number | null {
+  if (points.length < 2 || !(last > 0)) return null
+  const end = new Date(points[points.length - 1].t).getTime()
+  if (!Number.isFinite(end)) return null
+  const target = end - 24 * 3_600_000
+  let best: HistoryPoint | null = null
+  let bestDist = Infinity
+  for (const point of points) {
+    const time = new Date(point.t).getTime()
+    if (!Number.isFinite(time) || !(point.price > 0)) continue
+    const dist = Math.abs(time - target)
+    if (dist < bestDist) {
+      bestDist = dist
+      best = point
+    }
+  }
+  if (!best || bestDist > 3 * 3_600_000) return null
+  return percentMove(last, best.price)
+}
+
+/**
+ * Prefer the move implied by last/open (and a 24h candle when present).
+ * A percentage field that is 100× that move is a unit mismatch, not a live print.
+ * When the sources disagree and are not a simple 100× rescale, return null.
+ */
+export function resolveChange24h(input: {
+  last?: number | null
+  open?: number | null
+  percentage?: number | null
+  candlePct?: number | null
+}): number | null {
+  const fromOpen = percentMove(input.last, input.open)
+  const candle = finiteOrNull(input.candlePct)
+  const reported = finiteOrNull(input.percentage)
+  if (fromOpen != null && candle != null && !compatibleChange(fromOpen, candle)) return null
+  const trusted = fromOpen ?? candle
+  if (trusted != null) {
+    if (reported == null || compatibleChange(reported, trusted)) return roundChange(trusted)
+    if (compatibleChange(reported / 100, trusted) || compatibleChange(reported * 100, trusted)) return roundChange(trusted)
+    return null
+  }
+  if (reported == null || Math.abs(reported) >= 100) return null
+  return roundChange(reported)
+}
+
+function finiteOrNull(value: number | null | undefined): number | null {
+  return typeof value === 'number' && Number.isFinite(value) ? value : null
+}
+
+function compatibleChange(a: number, b: number): boolean {
+  const diff = Math.abs(a - b)
+  if (diff <= 4) return true
+  const scale = Math.max(Math.abs(a), Math.abs(b))
+  return scale > 0 && diff / scale <= 0.3
+}
+
+function roundChange(value: number): number {
+  return Number(value.toFixed(4))
+}

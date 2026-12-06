@@ -4,8 +4,10 @@ import { cached } from '@/research/http'
 import {
   type ChartInterval,
   fundingPercent,
+  changeFromHistory,
   historyFromOhlcv,
   pairFromUnified,
+  resolveChange24h,
   spotUnified,
   swapUnified,
 } from '@/research/marketSymbols'
@@ -113,16 +115,19 @@ async function fetchQuote(venue: Venue, type: 'spot' | 'swap', unified: string):
   const ticker = await exchange.fetchTicker(unified)
   const price = typeof ticker.last === 'number' ? ticker.last : ticker.close
   if (typeof price !== 'number' || !Number.isFinite(price)) return null
-  const change = typeof ticker.percentage === 'number' && Number.isFinite(ticker.percentage)
-    ? ticker.percentage
-    : changeFromOpen(price, ticker.open)
   let history: HistoryPoint[] = []
   try {
-    const rows = await exchange.fetchOHLCV(unified, '1h', undefined, 24)
+    const rows = await exchange.fetchOHLCV(unified, '1h', undefined, 26)
     history = historyFromOhlcv(rows)
   } catch {
     history = []
   }
+  const change = resolveChange24h({
+    last: price,
+    open: ticker.open,
+    percentage: ticker.percentage,
+    candlePct: changeFromHistory(history, price),
+  })
   return {
     price,
     change24h: change,
@@ -283,7 +288,3 @@ function levels(rows: Array<Array<number | undefined> | undefined> | undefined):
   })
 }
 
-function changeFromOpen(price: number, open: number | undefined): number | null {
-  if (typeof open !== 'number' || !Number.isFinite(open) || open === 0) return null
-  return ((price - open) / open) * 100
-}

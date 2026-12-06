@@ -1,13 +1,15 @@
-import type { AiAnswer, Citation, DataMode, Provenance } from '@/domain/types'
+import type { AiAnswer, Citation, DataMode, Provenance, ResearchRoleId } from '@/domain/types'
 import { RESEARCH_DISCLAIMER } from '@/domain/format'
-import { demoAllowed, envSet, missingKey, secretValue } from '@/research/env'
+import { envSet, secretValue } from '@/research/env'
 import { fetchJson } from '@/research/http'
 import { demoProvenance, liveProvenance, unconfiguredProvenance } from '@/research/provenance'
+import { groupRoles } from '@/research/roles'
 
 export interface BundlePoint {
   text: string
   citationIds: string[]
   keywords: string[]
+  role?: ResearchRoleId
 }
 
 export interface GroundingBundle {
@@ -24,21 +26,9 @@ const TRADE_REQUEST = /无风险|稳赚|保证|必涨|一定涨|下单|开多|�
 const BROAD = /总结|概况|梳理|分析|解读|怎么样|有哪些|列出|概述|帮我看|说明|什么情况|详情|解读一下|看一下/
 
 export async function answerQuestion(message: string, bundle: GroundingBundle): Promise<AiAnswer> {
-  if (!envSet('AI_API_KEY') && !demoAllowed()) {
-    const reason = missingKey('AI_API_KEY')
-    return {
-      facts: [],
-      inferences: [],
-      unknowns: [reason],
-      risks: ['没有配置模型时不会生成研判，也不会用演示问答填空。'],
-      disclaimer: RESEARCH_DISCLAIMER,
-      citations: [],
-      provenance: unconfiguredProvenance('外部模型', reason),
-    }
-  }
   const ruled = ruleAnswer(message, bundle)
-  if (!envSet('AI_API_KEY') || TRADE_REQUEST.test(message)) {
-    return { ...ruled, provenance: analystProvenance(bundle.dataMode, false) }
+  if (ruled.roles?.length || !envSet('AI_API_KEY') || TRADE_REQUEST.test(message)) {
+    return { ...ruled, provenance: analystProvenance(bundle.dataMode, false, Boolean(ruled.roles?.length)) }
   }
   try {
     const polished = await polish(message, bundle, ruled)
@@ -60,8 +50,14 @@ function ruleAnswer(message: string, bundle: GroundingBundle): Omit<AiAnswer, 'p
   if (TRADE_REQUEST.test(text)) {
     return empty(bundle, ['不能回答收益承诺或下单请求。可以改问已引用数据里的事实、缺失项和不确定的地方。'], risks)
   }
-  const broad = BROAD.test(text)
-  const facts = (broad ? bundle.facts : bundle.facts.filter((item) => matches(text, item))).slice(0, 8)
+  const checklist = /每日复盘|风险检查/.test(text) || bundle.title === '每日复盘' || bundle.title === '风险检查'
+  const broad = BROAD.test(text) || checklist
+  const selected = broad ? bundle.facts : bundle.facts.filter((item) => matches(text, item))
+  const roles = groupRoles(selected, {
+    fillEmpty: checklist,
+    lead: /风险检查/.test(text) || bundle.title === '风险检查' ? 'risk' : undefined,
+  })
+  const facts = (roles.length ? roles.flatMap((role) => role.facts.map((fact) => ({ ...fact, keywords: [], role: role.id }))) : selected.slice(0, 8))
   const inferences = (broad ? bundle.inferences : bundle.inferences.filter((item) => matches(text, item))).slice(0, 5)
   if (!facts.length) {
     return empty(bundle, ['当前上下文没有可引用的事实来回答这个问题。不会编造新闻、帖文、地址或价格。'], risks)
@@ -74,6 +70,7 @@ function ruleAnswer(message: string, bundle: GroundingBundle): Omit<AiAnswer, 'p
     risks,
     disclaimer: RESEARCH_DISCLAIMER,
     citations: bundle.citations.filter((citation) => citationIds.has(citation.id)),
+    roles: roles.length ? roles : undefined,
   }
 }
 
@@ -101,7 +98,13 @@ function unique(items: string[]): string[] {
   return [...new Set(items.filter(Boolean))]
 }
 
-function analystProvenance(dataMode: DataMode, external: boolean): Provenance {
+function analystProvenance(dataMode: DataMode, external: boolean, roles = false): Provenance {
+  if (roles && !external) {
+    const note = '分角色研判只重组已经拉取的数据。每条事实保留来源引用，不把模型输出当成新的行情。'
+    if (dataMode === 'unconfigured') return unconfiguredProvenance('分角色研判', note)
+    if (dataMode === 'demo') return demoProvenance('分角色研判', note)
+    return liveProvenance('分角色研判', new Date().toISOString(), note, null, 5 * 60 * 1000)
+  }
   if (external) {
     return liveProvenance('外部模型', new Date().toISOString(), '措辞经过外部模型整理，事实仍限制在应用内引用中。', null, 5 * 60 * 1000)
   }

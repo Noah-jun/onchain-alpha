@@ -4,14 +4,14 @@ import { demoAllowed, envSet, missingKey } from '@/research/env'
 export function listSources(): SourceStatus[] {
   const demo = demoAllowed()
   const items: SourceStatus[] = [
-    liveSource('market', '行情', 'CoinGecko、Yahoo Finance、OKX、Bitget、Gate，Binance/Bybit 不可达时自动跳过', '约 45 秒缓存', [
+    liveSource('market', '行情', 'CCXT 公开行情（OKX、Bitget、Gate、Binance、Bybit）与 Yahoo Finance；CoinGecko 作现货兜底', '约 45 秒缓存', [
       ['COINGECKO_API_KEY', '可选。CoinGecko 免费接口不强制', envSet('COINGECKO_API_KEY')],
-    ], '默认使用免密钥公开接口。'),
+    ], '加密行情走 CCXT 公开接口，不需要交易所 API Key。QQQ、标普 500 和 WTI 仍用 Yahoo Finance。'),
     keyedSource('news', '新闻', 'NEWSLIQUID_API_TOKEN', 'OpenNews POST /open/news_search，另加免密钥每日热点 GET /open/free_hot', '在 https://6551.io/mcp 获取。CryptoPanic 的 NEWS_API_KEY 只是可选兜底。'),
     keyedSource('social', 'X 讨论', 'NEWSLIQUID_API_TOKEN', 'OpenTwitter POST /open/twitter_search 与 /open/twitter_watch', '在 https://6551.io/mcp 获取。X_BEARER_TOKEN 只是可选兜底。'),
-    liveSource('funding', '资金费率', 'Binance、Bybit、OKX、Gate、Bitget 公开资金费率', '约 45 秒缓存', [], '默认免密钥。Binance 返回 451 或 Bybit 返回 403 时，其余交易所仍会展示。'),
+    liveSource('funding', '资金费率', 'CCXT 公开资金费率（OKX、Bitget），Gate、Binance、Bybit 仍用各自公开接口', '约 45 秒缓存', [], '默认免密钥。某个交易所失败时不会用演示费率填补，其余交易所仍会展示。'),
     keyedSource('onchain', '链上与聪明钱', 'NEWSLIQUID_API_TOKEN', 'OpenTrade 只读 POST /market/signal-list。不下单。', '同一枚 NewsLiquid token。Whale Alert 的 WHALE_ALERT_API_KEY 仍可选。'),
-    liveSource('volatility', '5 分钟波动', 'OKX、Gate、Bitget、Binance、Bybit 的 5 分钟 K 线', '约 20 秒缓存', [], '绝对变化超过 10% 才记为异常，并由实际返回的交易所做核对。'),
+    liveSource('volatility', '5 分钟波动', 'CCXT 5 分钟 K 线（OKX、Bitget），Gate、Binance、Bybit 仍用各自公开 K 线', '约 20 秒缓存', [], '绝对变化超过 10% 才记为异常，并由实际返回的交易所做核对。拉不到 K 线时显示暂无数据。'),
     {
       id: 'ai',
       name: 'AI 对话',
@@ -36,15 +36,15 @@ export function listSources(): SourceStatus[] {
     const social = items.find((item) => item.id === 'social')
     const chain = items.find((item) => item.id === 'onchain')
     if (news) {
-      news.note = `${missingKey('NEWSLIQUID_API_TOKEN')}。每日热点仍请求免密钥 GET /open/free_hot。`
+      news.note = `${missingKey('NEWSLIQUID_API_TOKEN')} 每日热点仍请求免密钥 GET /open/free_hot。`
       news.envVars.push({ name: 'NEWS_API_KEY', purpose: 'CryptoPanic 可选兜底', set: envSet('NEWS_API_KEY') })
     }
     if (social) {
-      social.note = `${missingKey('NEWSLIQUID_API_TOKEN')}。X_BEARER_TOKEN 为可选兜底。`
+      social.note = `${missingKey('NEWSLIQUID_API_TOKEN')} X_BEARER_TOKEN 为可选兜底。`
       social.envVars.push({ name: 'X_BEARER_TOKEN', purpose: 'X API 可选兜底', set: envSet('X_BEARER_TOKEN') })
     }
     if (chain) {
-      chain.note = `${missingKey('NEWSLIQUID_API_TOKEN')}。OKX 公开成交不需要这个 token。链上充提另需 WHALE_ALERT_API_KEY。`
+      chain.note = `${missingKey('NEWSLIQUID_API_TOKEN')} OKX 公开成交不需要这个 token。链上充提另需 WHALE_ALERT_API_KEY。`
       chain.envVars.push({ name: 'WHALE_ALERT_API_KEY', purpose: 'Whale Alert 可选', set: envSet('WHALE_ALERT_API_KEY') })
     }
   }

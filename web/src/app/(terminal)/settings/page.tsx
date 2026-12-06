@@ -28,7 +28,7 @@ export default function SettingsPage() {
   return (
     <div>
       <PageIntro kicker="设置" title="数据源与自选">
-        行情、资金费率和 5 分钟波动默认使用免密钥公开接口。密钥保存在这台浏览器，请求时通过请求头交给服务端，页面和接口响应都不会回显密钥。演示快照只有 RESEARCH_ALLOW_DEMO=1 才会出现。
+        加密行情、资金费率和 5 分钟 K 线默认走 CCXT 公开接口，不需要交易所 API Key。QQQ、标普 500 和 WTI 仍用 Yahoo Finance。密钥保存在这台浏览器，请求时通过请求头交给服务端，页面和接口响应都不会回显密钥。演示快照只有 RESEARCH_ALLOW_DEMO=1 才会出现。
       </PageIntro>
       <KeyVault onChanged={() => void sourceState.reload()} />
       <AgentPrompts />

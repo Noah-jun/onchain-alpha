@@ -7,20 +7,24 @@ import type {
   NewsArticle,
   Provenance,
   Quote,
+  ResearchRoleId,
   VolatilityAlert,
   WhaleTransfer,
 } from '@/domain/types'
 import { formatFunding, formatShanghai, formatUsd, observationLabel, volStatusLabel } from '@/domain/format'
+import { shortTitle } from '@/domain/newsText'
 import { assertFundingRules, buildOpportunities } from '@/domain/fundingLogic'
 import { assertVolatilityRules } from '@/domain/volatility'
 import { answerQuestion, type GroundingBundle } from '@/research/adapters/ai'
 import { loadFunding } from '@/research/adapters/funding'
-import { loadQuotes } from '@/research/adapters/market'
+import { loadBook, loadKlines, loadQuotes } from '@/research/adapters/market'
 import { loadNews, loadNewsItem, loadNewsSection } from '@/research/adapters/news'
 import { loadFlow, loadFlows } from '@/research/adapters/onchain'
 import { loadTopic, loadTopics } from '@/research/adapters/social'
 import { loadVolatility } from '@/research/adapters/volatility'
 import { normalizeSymbol } from '@/research/env'
+import { composeBriefing } from '@/research/briefing'
+import { isChartInterval } from '@/research/marketSymbols'
 import { loadDailySections, loadListingBundle } from '@/research/newsliquid/content'
 
 import { listSources } from '@/research/sources'
@@ -76,6 +80,42 @@ export async function getQuote(symbol: string): Promise<Quote | null> {
   if (!normalized) return null
   const loaded = await loadQuotes([normalized])
   return loaded.quotes[0] ?? null
+}
+
+export async function getKlines(symbol: string, intervalRaw: string) {
+  const interval = isChartInterval(intervalRaw) ? intervalRaw : '1h'
+  const loaded = await loadKlines(symbol, interval)
+  return { symbol: normalizeSymbol(symbol), interval, ...loaded }
+}
+
+export async function getOrderBook(symbol: string) {
+  const loaded = await loadBook(symbol)
+  return { symbol: normalizeSymbol(symbol), ...loaded }
+}
+
+export async function getBriefing(watchlist: string[] = []) {
+  const extras = watchlist.map(normalizeSymbol).filter(Boolean)
+  const [market, news, funding, flows] = await Promise.all([
+    getMarket(extras),
+    getNews(),
+    getFundingBoard(),
+    getFlows(extras.filter((symbol) => symbol.endsWith('USDT'))),
+  ])
+  return composeBriefing({
+    generatedAt: new Date().toISOString(),
+    quotes: market.quotes,
+    quotesProvenance: market.provenance,
+    news: news.items.slice(0, 6),
+    newsNotice: news.provenance.mode === 'unconfigured' ? news.provenance.note : news.error,
+    rates: funding.rates,
+    fundingProvenance: funding.provenance,
+    flows: flows.items,
+    flowProvenance: flows.provenance,
+    flowNotice: flows.hiddenBelow > 0 ? `有 ${flows.hiddenBelow} 笔公开成交低于当前最低金额，未列入异常资金流。` : null,
+    anomalies: market.anomalies,
+    scans: market.scans,
+    webhookSet: Boolean(process.env.BRIEFING_WEBHOOK_URL?.trim()),
+  })
 }
 
 export async function getNews() {
@@ -188,15 +228,26 @@ async function buildBundle(context: { type?: string; id?: string; perp?: string 
   if (type === 'flow' && id) return flowBundle(await getFlowById(id))
   if (type === 'volatility' && id) return volBundle(await getVolatilityById(id))
   if (type === 'market' && id) return quoteBundle(await getQuote(id))
+  if (type === 'checklist') return checklistBundle(id)
   return digestBundle()
 }
 
-function cite(id: string, source: string, title: string, url: string | null, updatedAt: string | null, mode: DataMode): Citation {
-  return { id, source, title, url, updatedAt, mode }
+function cite(id: string, source: string, title: string, url: string | null, updatedAt: string | null, mode: DataMode, freshness?: Provenance['freshness']): Citation {
+  return { id, source, title, url, updatedAt, mode, freshness }
 }
 
-function point(text: string, citationIds: string[], keywords: string[]) {
-  return { text, citationIds, keywords }
+function point(text: string, citationIds: string[], keywords: string[], role?: ResearchRoleId) {
+  return { text, citationIds, keywords, role }
+}
+
+function endSentence(text: string): string {
+  const trimmed = text.trim()
+  return /[.。!?！？…]$/.test(trimmed) ? `${trimmed} ` : `${trimmed}。`
+}
+
+async function checklistBundle(id: string): Promise<GroundingBundle> {
+  const digest = await digestBundle()
+  return { ...digest, title: id === 'risk' ? '风险检查' : '每日复盘' }
 }
 
 async function digestBundle(): Promise<GroundingBundle> {
@@ -207,22 +258,38 @@ async function digestBundle(): Promise<GroundingBundle> {
   const facts = []
   for (const quote of board.quotes) {
     const cid = `q-${quote.symbol}`
-    citations.push(cite(cid, quote.provenance.source, quote.name, quote.provenance.sourceUrl, quote.provenance.updatedAt, quote.provenance.mode))
+    citations.push(cite(cid, quote.provenance.source, quote.name, quote.provenance.sourceUrl, quote.provenance.updatedAt, quote.provenance.mode, quote.provenance.freshness))
+    const change = quote.change24h == null ? '暂无' : `${quote.change24h >= 0 ? '+' : ''}${quote.change24h.toFixed(2)}%`
+    const delay = quote.provenance.freshness === 'stale' ? '，数据延迟' : ''
     facts.push(point(
       quote.price == null
-        ? `${quote.symbol} 暂无价格。状态：${quote.provenance.mode} / ${quote.provenance.freshness}。`
-        : `${quote.name}（${quote.symbol}）${formatUsd(quote.price)}，24 小时 ${quote.change24h?.toFixed(2) ?? '暂无'}%，更新于 ${formatShanghai(quote.provenance.updatedAt)}，${quote.provenance.mode === 'demo' ? '演示' : quote.provenance.mode}。`,
+        ? `${quote.symbol} 暂无价格。状态：${quote.provenance.freshness === 'stale' ? '数据延迟' : '暂无数据'}。${quote.provenance.note}`
+        : `${quote.name}（${quote.symbol}）${formatUsd(quote.price)}，24 小时 ${change}，更新于 ${formatShanghai(quote.provenance.updatedAt)}，来源 ${quote.provenance.source}${delay}。`,
       [cid],
-      [quote.symbol, quote.name, '价格', '行情', '看板']
+      [quote.symbol, quote.name, '价格', '行情', '看板'],
+      'market'
     ))
   }
-  for (const rate of funding.rates.filter((item) => Math.abs(item.ratePct) > 0.5)) {
-    const cid = `f-${rate.id}`
-    citations.push(cite(cid, rate.provenance.source, `${rate.exchange} ${rate.pair}`, null, rate.updatedAt, rate.provenance.mode))
+  const extremeRates = funding.rates.filter((item) => Math.abs(item.ratePct) > 0.5)
+  const fundingRows = extremeRates.length ? extremeRates : [...funding.rates].sort((a, b) => Math.abs(b.ratePct) - Math.abs(a.ratePct)).slice(0, 3)
+  if (!fundingRows.length) {
+    const cid = 'f-empty'
+    citations.push(cite(cid, funding.provenance.source, '资金费率', funding.provenance.sourceUrl, funding.provenance.updatedAt, funding.provenance.mode))
     facts.push(point(
-      `${rate.exchange} ${rate.pair} 资金费率 ${formatFunding(rate.ratePct)}，结算周期 ${rate.period}。`,
+      funding.provenance.mode === 'unconfigured' ? `资金费率未配置。${funding.provenance.note}` : `资金费率暂无数据。${funding.provenance.note}`,
       [cid],
-      [rate.pair, rate.base, rate.exchange, '资金费率', '费率']
+      ['资金费率', '暂无数据', '未配置'],
+      'funding'
+    ))
+  }
+  for (const rate of fundingRows) {
+    const cid = `f-${rate.id}`
+    citations.push(cite(cid, rate.provenance.source, `${rate.exchange} ${rate.pair}`, rate.provenance.sourceUrl, rate.updatedAt, rate.provenance.mode))
+    facts.push(point(
+      `${rate.exchange} ${rate.pair} 资金费率 ${formatFunding(rate.ratePct)}，结算周期 ${rate.period}，标记价 ${formatUsd(rate.markPrice)}，更新 ${formatShanghai(rate.updatedAt)}。`,
+      [cid],
+      [rate.pair, rate.base, rate.exchange, '资金费率', '费率'],
+      'funding'
     ))
   }
   for (const opportunity of funding.opportunities) {
@@ -231,34 +298,78 @@ async function digestBundle(): Promise<GroundingBundle> {
     facts.push(point(
       `${opportunity.pair} 被标为${opportunity.label}。费率差 ${opportunity.spreadPct.toFixed(4)} 个百分点。缺失：${opportunity.missing.join('、') || '无'}。`,
       [cid],
-      [opportunity.pair, '套利', '费率差', '待验证']
+      [opportunity.pair, '套利', '费率差', '待验证'],
+      'funding'
     ))
+  }
+  if (!board.headlines.length) {
+    const cid = 'n-empty'
+    citations.push(cite(cid, '新闻', '新闻列表', null, null, board.notices.some((item) => item.id === 'news') ? 'unconfigured' : 'live'))
+    facts.push(point(board.notices.find((item) => item.id === 'news')?.message || '新闻暂无数据。', [cid], ['新闻', '暂无数据', '未配置'], 'news'))
   }
   for (const article of board.headlines) {
     const cid = `n-${article.id}`
-    citations.push(cite(cid, article.provenance.source, article.title, article.url, article.publishedAt, article.provenance.mode))
-    facts.push(point(`${article.title}。相关资产：${article.analysis.relatedAssets.join('、') || '未识别'}。`, [cid], ['新闻', article.title, ...article.analysis.relatedAssets]))
+    const headline = shortTitle(article.title, article.summary, article.body)
+    citations.push(cite(cid, article.provenance.source, headline, article.url, article.publishedAt, article.provenance.mode, article.provenance.freshness))
+    facts.push(point(
+      `${endSentence(headline)}时间 ${formatShanghai(article.publishedAt)}。来源 ${article.provenance.source}。`,
+      [cid],
+      ['新闻', headline],
+      'news'
+    ))
+  }
+  if (!flows.items.length) {
+    const cid = 'w-empty'
+    citations.push(cite(cid, flows.provenance.source, '资金流', flows.provenance.sourceUrl, flows.provenance.updatedAt, flows.provenance.mode))
+    const flowText = flows.provenance.mode === 'unconfigured'
+      ? `资金流未配置。${flows.provenance.note}`
+      : flows.hiddenBelow > 0
+        ? `有 ${flows.hiddenBelow} 笔公开成交低于当前最低金额，未列入异常资金流。${flows.provenance.note}`
+        : `异常资金流暂无数据。${flows.provenance.note}`
+    facts.push(point(flowText, [cid], ['巨鲸', '转账', '暂无数据', '未配置'], 'flows'))
+  }
+  for (const flow of flows.items.slice(0, 6)) {
+    const cid = `w-${flow.id}`
+    citations.push(cite(cid, flow.provenance.source, flow.asset, flow.explorerUrl, flow.timestamp, flow.provenance.mode))
+    facts.push(point(
+      `${flow.asset} 转移，观察状态 ${observationLabel(flow.observation)}，美元价值 ${formatUsd(flow.amountUsd)}，时间 ${formatShanghai(flow.timestamp)}。`,
+      [cid],
+      [flow.asset, '巨鲸', '转账', '充值', '提现'],
+      'flows'
+    ))
+  }
+  const riskCid = 'risk-board'
+  citations.push(cite(riskCid, '研究终端', '风险限制', null, new Date().toISOString(), board.provenance.mode))
+  facts.push(point('费率差不是可实现利润。手续费、盘口和保证金没有被证明可以忽略，本工具不下单。', [riskCid], ['风险', '收益', '费率差', '下单'], 'risk'))
+  if (!board.anomalies.length) {
+    facts.push(point(
+      board.scans.length
+        ? `已计算 ${board.scans.length} 个 5 分钟窗口，没有超过 10% 的异常。最大变化是 ${board.scans[0].symbol} ${board.scans[0].change5m.toFixed(2)}%（${board.scans[0].exchange}）。`
+        : '5 分钟波动暂无 K 线，不能做跨所核对。',
+      [riskCid],
+      ['异常', '波动', '5分钟', '风险'],
+      'risk'
+    ))
   }
   for (const alert of board.anomalies) {
     const cid = `v-${alert.id}`
     citations.push(cite(cid, alert.provenance.source, alert.symbol, null, alert.windowEnd, alert.provenance.mode))
-    facts.push(point(`${alert.symbol} 5 分钟 ${alert.change5m.toFixed(2)}%，状态 ${volStatusLabel(alert.status)}。`, [cid], [alert.symbol, '异常', '波动', '5分钟']))
+    facts.push(point(`${alert.symbol} 5 分钟 ${alert.change5m.toFixed(2)}%，状态 ${volStatusLabel(alert.status)}。`, [cid], [alert.symbol, '异常', '波动', '5分钟', '风险'], 'risk'))
   }
-  for (const flow of flows.items) {
-    const cid = `w-${flow.id}`
-    citations.push(cite(cid, flow.provenance.source, flow.asset, flow.explorerUrl, flow.timestamp, flow.provenance.mode))
-    facts.push(point(
-      `${flow.asset} 转移，观察状态 ${observationLabel(flow.observation)}，美元价值 ${formatUsd(flow.amountUsd)}。`,
-      [cid],
-      [flow.asset, '巨鲸', '转账', '充值', '提现']
-    ))
+  for (const source of listSources()) {
+    const cid = `src-${source.id}`
+    const state = source.displayMode === 'unconfigured' ? '未配置' : source.displayMode === 'demo' ? '演示' : '实时'
+    citations.push(cite(cid, source.name, source.adapter, null, null, source.displayMode))
+    const sourceText = source.displayMode === 'unconfigured' ? `${source.name}：${source.note}` : `${source.name}：${state}。${source.note}`
+    facts.push(point(sourceText, [cid], [source.name, '数据源', '未配置', '风险'], 'risk'))
   }
   const dataMode = combinedMode([board.provenance, funding.provenance, flows.provenance])
+  const unconfigured = listSources().filter((source) => source.displayMode === 'unconfigured').map((source) => `${source.name}未配置`)
   return {
     title: '研究终端摘要',
     facts,
     inferences: [point('以上数字只在各自的引用时间与数据模式内有效。演示条目不能当成当前市场。', citations.slice(0, 1).map((item) => item.id), ['演示', '实时', '现在'])],
-    unknowns: ['外部原始文件是否与演示稿一致', '未接入的数据源当前数值'],
+    unknowns: ['快照之后的价格和费率', '没有返回数据的交易所当前数值', ...unconfigured],
     risks: ['摘要会漏掉筛选后才看得见的行。', '不能从热度或费率差推出收益。'],
     citations,
     dataMode,

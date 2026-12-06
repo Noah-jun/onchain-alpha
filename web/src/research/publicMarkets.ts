@@ -1,7 +1,9 @@
-import type { FundingRate, HistoryPoint, MoveScan, Provenance, Quote, WhaleTransfer } from '@/domain/types'
+import type { FundingRate, HistoryPoint, MoveScan, OrderBookSnapshot, Provenance, Quote, WhaleTransfer } from '@/domain/types'
 import { deriveVolatilityStatus, isFiveMinuteShock } from '@/domain/volatility'
+import { ccxt5m, ccxtFunding, ccxtKlines, ccxtOrderBook, ccxtQuote } from '@/research/ccxtMarkets'
 import { demoAllowed, envSet, secretValue } from '@/research/env'
 import { cached, fetchJson } from '@/research/http'
+import { aggregateHours, type ChartInterval } from '@/research/marketSymbols'
 import { failedLiveProvenance, liveProvenance } from '@/research/provenance'
 
 const TTL = 45_000
@@ -60,6 +62,7 @@ function quoteLoaders(symbol: string): Array<() => Promise<Quote | null>> {
   if (YAHOO[symbol]) return [() => yahooQuote(symbol)]
   if (symbol.endsWith('USDT')) {
     return [
+      () => ccxtPerpQuote(symbol),
       () => okxSwapQuote(symbol),
       () => bitgetSwapQuote(symbol),
       () => gateSwapQuote(symbol),
@@ -68,10 +71,24 @@ function quoteLoaders(symbol: string): Array<() => Promise<Quote | null>> {
     ]
   }
   const gecko = GECKO[symbol]
-  const loaders: Array<() => Promise<Quote | null>> = []
+  const loaders: Array<() => Promise<Quote | null>> = [
+    () => ccxtSpotQuote(symbol),
+  ]
   if (gecko) loaders.push(() => geckoQuote(symbol, gecko))
   loaders.push(() => okxSpotQuote(symbol), () => mexcSpotQuote(symbol))
   return loaders
+}
+
+async function ccxtSpotQuote(symbol: string): Promise<Quote | null> {
+  const row = await ccxtQuote(symbol, 'spot')
+  if (!row) return null
+  return quote(symbol, NAMES[symbol] || symbol, 'crypto', row.price, row.change24h, row.history, row.source, row.sourceUrl, row.updatedAt)
+}
+
+async function ccxtPerpQuote(symbol: string): Promise<Quote | null> {
+  const row = await ccxtQuote(symbol, 'perp')
+  if (!row) return null
+  return quote(symbol, `${symbol} 永续`, 'perp', row.price, row.change24h, row.history, row.source, row.sourceUrl, row.updatedAt)
 }
 
 function blankQuote(symbol: string, errors: string[]): Quote {
@@ -123,9 +140,7 @@ async function yahooQuote(symbol: string): Promise<Quote> {
   if (typeof price !== 'number') throw new Error('Yahoo Finance 无价格')
   const previous = result?.meta?.chartPreviousClose
   const change = typeof previous === 'number' && previous !== 0 ? ((price - previous) / previous) * 100 : null
-  const times = result?.timestamp ?? []
-  const closes = result?.indicators?.quote?.[0]?.close ?? []
-  const history = times.flatMap((time, index) => typeof closes[index] === 'number' ? [{ t: new Date(time * 1000).toISOString(), price: closes[index] as number }] : [])
+  const history = yahooHistory(result)
   const updated = result?.meta?.regularMarketTime ? new Date(result.meta.regularMarketTime * 1000).toISOString() : new Date().toISOString()
   return quote(symbol, NAMES[symbol] || symbol, 'traditional', price, change, history, 'Yahoo Finance', 'https://finance.yahoo.com', updated)
 }
@@ -254,17 +269,19 @@ function quote(
 }
 
 export async function loadLiveFunding(): Promise<{ rates: FundingRate[]; provenance: Provenance; error: string | null; venues: string[] }> {
+  const fromCcxt = await ccxtFunding().catch(() => [] as FundingRate[])
+  const have = new Set(fromCcxt.map((rate) => rate.exchange))
   const settled = await Promise.allSettled([
-    binanceFunding(),
-    bybitFunding(),
-    gateFunding(),
-    bitgetFunding(),
+    have.has('Binance') ? Promise.resolve([] as FundingRate[]) : binanceFunding(),
+    have.has('Bybit') ? Promise.resolve([] as FundingRate[]) : bybitFunding(),
+    have.has('Gate') ? Promise.resolve([] as FundingRate[]) : gateFunding(),
+    have.has('Bitget') ? Promise.resolve([] as FundingRate[]) : bitgetFunding(),
   ])
   const chunks = settled.flatMap((item) => item.status === 'fulfilled' ? [item.value] : [])
-  let rates = chunks.flat()
+  let rates = dedupeRates([...fromCcxt, ...chunks.flat()])
   const venues = [...new Set(rates.map((rate) => rate.exchange))]
   const selected = new Set(selectPairs(rates))
-  const okx = await okxFunding([...selected]).catch(() => [] as FundingRate[])
+  const okx = have.has('OKX') ? [] : await okxFunding([...selected]).catch(() => [] as FundingRate[])
   rates = dedupeRates([...rates, ...okx])
   if (okx.length) venues.push('OKX')
   const kept = new Set(selectPairs(rates))
@@ -280,7 +297,7 @@ export async function loadLiveFunding(): Promise<{ rates: FundingRate[]; provena
   return {
     rates,
     venues,
-    provenance: liveProvenance(venues.join(' / '), new Date().toISOString(), '公开资金费率。手续费、盘口和保证金不在这些接口里，跨所价差仍是待验证。', 'https://www.okx.com'),
+    provenance: liveProvenance(venues.join(' / '), new Date().toISOString(), 'CCXT 公开资金费率。某个交易所失败时不填演示数字。手续费、盘口和保证金不在这些接口里，跨所价差仍是待验证。', 'https://www.okx.com'),
     error: null,
   }
 }
@@ -492,14 +509,29 @@ export async function loadLiveMoves(extra: string[]): Promise<{ items: import('@
 
 async function loadCandles(symbol: string): Promise<{ exchange: string; closed: Candle; previous: Candle | null }[]> {
   const tasks = [
-    () => okxCandles(symbol),
+    () => candleFrom('okx', 'OKX', symbol, okxCandles),
+    () => candleFrom('bitget', 'Bitget', symbol, bitgetCandles),
     () => gateCandles(symbol),
-    () => bitgetCandles(symbol),
     () => binanceCandles(symbol),
     () => bybitCandles(symbol),
   ]
   const settled = await Promise.allSettled(tasks.map((task) => task()))
   return settled.flatMap((item) => item.status === 'fulfilled' && item.value ? [item.value] : [])
+}
+
+async function candleFrom(
+  id: string,
+  label: string,
+  symbol: string,
+  fallback: (symbol: string) => Promise<{ exchange: string; closed: Candle; previous: Candle | null } | null>
+) {
+  try {
+    const viaCcxt = await ccxt5m(id, label, symbol)
+    if (viaCcxt) return viaCcxt
+  } catch {
+    // The direct public REST call below is the same candle, not a substitute number.
+  }
+  return fallback(symbol)
 }
 
 function closedPair(rows: Candle[]): { closed: Candle; previous: Candle | null } | null {
@@ -655,6 +687,99 @@ function gateId(symbol: string): string | null {
 function numberOrNull(value: string | undefined): number | null {
   const parsed = Number(value)
   return Number.isFinite(parsed) ? parsed : null
+}
+
+export async function loadLiveKlines(symbol: string, interval: ChartInterval): Promise<{ points: HistoryPoint[]; provenance: Provenance; error: string | null }> {
+  if (YAHOO[symbol]) {
+    try {
+      const points = await yahooKlines(symbol, interval)
+      if (points.length < 2) {
+        return { points: [], provenance: failedLiveProvenance('Yahoo Finance', `${symbol} 没有返回足够的 K 线。`), error: '暂无历史序列' }
+      }
+      return {
+        points,
+        provenance: liveProvenance('Yahoo Finance', points[points.length - 1].t, '公开 K 线', 'https://finance.yahoo.com'),
+        error: null,
+      }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : '请求失败'
+      return { points: [], provenance: failedLiveProvenance('Yahoo Finance', message), error: '暂无历史序列' }
+    }
+  }
+  const kind = symbol.endsWith('USDT') ? 'perp' : 'spot'
+  const row = await ccxtKlines(symbol, kind, interval).catch(() => null)
+  if (!row || row.history.length < 2) {
+    return {
+      points: [],
+      provenance: failedLiveProvenance('CCXT', `${symbol} 的公开 K 线没有返回。这不是演示数据。`),
+      error: '暂无历史序列',
+    }
+  }
+  return {
+    points: row.history,
+    provenance: liveProvenance(row.source, row.updatedAt, 'CCXT 公开 K 线，无需交易所密钥', row.sourceUrl),
+    error: null,
+  }
+}
+
+export async function loadLiveBook(symbol: string): Promise<{ book: OrderBookSnapshot | null; provenance: Provenance; error: string | null }> {
+  if (YAHOO[symbol]) {
+    const provenance = failedLiveProvenance('订单簿', '传统资产没有加密交易所订单簿。')
+    return { book: null, provenance, error: '暂无数据' }
+  }
+  const kind = symbol.endsWith('USDT') ? 'perp' : 'spot'
+  const book = await ccxtOrderBook(symbol, kind).catch(() => null)
+  if (!book) {
+    const provenance = failedLiveProvenance('CCXT 订单簿', `${symbol} 没有返回公开订单簿。`)
+    return { book: null, provenance, error: '暂无数据' }
+  }
+  const provenance = liveProvenance(book.exchange, book.updatedAt, 'CCXT 公开订单簿，无需交易所密钥', book.sourceUrl, 60_000)
+  return {
+    book: { exchange: book.exchange, bids: book.bids, asks: book.asks, updatedAt: book.updatedAt, provenance },
+    provenance,
+    error: null,
+  }
+}
+
+const YAHOO_BARS: Record<ChartInterval, { interval: string; range: string; aggregate?: number }> = {
+  '15m': { interval: '15m', range: '5d' },
+  '1h': { interval: '60m', range: '1mo' },
+  '4h': { interval: '60m', range: '3mo', aggregate: 4 },
+  '1d': { interval: '1d', range: '6mo' },
+}
+
+async function yahooKlines(symbol: string, interval: ChartInterval): Promise<HistoryPoint[]> {
+  const ticker = YAHOO[symbol]
+  const query = YAHOO_BARS[interval]
+  const body = await cached(`yahoo-klines:${ticker}:${interval}`, TTL, () => fetchJson<{
+    chart?: { result?: { timestamp?: number[]; indicators?: { quote?: { open?: (number | null)[]; high?: (number | null)[]; low?: (number | null)[]; close?: (number | null)[]; volume?: (number | null)[] }[] } }[] }
+  }>(`https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(ticker)}?interval=${query.interval}&range=${query.range}`))
+  const points = yahooHistory(body.chart?.result?.[0])
+  return query.aggregate ? aggregateHours(points, query.aggregate) : points
+}
+
+function yahooHistory(result: { timestamp?: number[]; indicators?: { quote?: { open?: (number | null)[]; high?: (number | null)[]; low?: (number | null)[]; close?: (number | null)[]; volume?: (number | null)[] }[] } } | undefined): HistoryPoint[] {
+  const times = result?.timestamp ?? []
+  const bar = result?.indicators?.quote?.[0]
+  const points: HistoryPoint[] = []
+  times.forEach((time, index) => {
+    const close = bar?.close?.[index]
+    if (typeof close !== 'number' || !Number.isFinite(close)) return
+    const open = bar?.open?.[index]
+    const high = bar?.high?.[index]
+    const low = bar?.low?.[index]
+    const volume = bar?.volume?.[index]
+    points.push({
+      t: new Date(time * 1000).toISOString(),
+      price: close,
+      open: typeof open === 'number' ? open : undefined,
+      high: typeof high === 'number' ? high : undefined,
+      low: typeof low === 'number' ? low : undefined,
+      close,
+      volume: typeof volume === 'number' ? volume : undefined,
+    })
+  })
+  return points
 }
 
 export function usesDemo(): boolean {

@@ -4,7 +4,8 @@ import Link from 'next/link'
 import { useParams } from 'next/navigation'
 import type { Quote } from '@/domain/types'
 import { formatShanghai, formatUsd } from '@/domain/format'
-import { ChangeText, DataNotice, ErrorBlock, LoadingBlock, PageIntro, PriceChart, useResearch } from '@/components/terminal/ui'
+import { ChangeText, DataNotice, ErrorBlock, LoadingBlock, PageIntro, useResearch } from '@/components/terminal/ui'
+import { CandleChart, OrderBookPanel } from '@/components/terminal/CandleChart'
 import { ChatPanel } from '@/components/terminal/ChatPanel'
 
 export default function AssetPage() {
@@ -15,7 +16,7 @@ export default function AssetPage() {
     <div>
       <Link href="/" className="text-xs text-neutral-500">← 市场看板</Link>
       <PageIntro kicker="价格路径" title={data?.name || symbol || '资产'}>
-        图表使用当前数据源返回的历史点。没有序列时显示暂无历史，而不是画一条假线。
+        K 线来自 CCXT 或 Yahoo Finance 的公开数据。没有序列时显示暂无历史，不画假线。订单簿只在加密现货或永续上出现。
       </PageIntro>
       {loading && !data ? <LoadingBlock /> : null}
       {error && !data ? <ErrorBlock message={error} onRetry={reload} /> : null}
@@ -26,8 +27,9 @@ export default function AssetPage() {
             <p className="num text-3xl">{formatUsd(data.price)}</p>
             <div className="mt-2"><ChangeText value={data.change24h} /></div>
             <p className="mt-2 text-xs text-neutral-500">24 小时变化的统计口径以数据源为准。更新 {formatShanghai(data.provenance.updatedAt)}。</p>
-            <div className="mt-4"><PriceChart points={data.history} /></div>
           </section>
+          <CandleChart symbol={data.symbol} />
+          <OrderBookPanel symbol={data.symbol} />
           <section className="overflow-x-auto rounded-lg border border-[#e7e7e4]">
             <table className="min-w-full text-left text-sm">
               <thead className="text-xs text-neutral-500">

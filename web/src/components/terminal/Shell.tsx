@@ -7,6 +7,7 @@ import { TranslateProvider } from '@/components/terminal/translate'
 
 const NAV = [
   { href: '/', label: '市场看板' },
+  { href: '/briefing', label: '每日简报' },
   { href: '/news', label: '热点新闻' },
   { href: '/discussions', label: '热门讨论' },
   { href: '/funding', label: '资金费率' },

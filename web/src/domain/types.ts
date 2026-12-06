@@ -17,6 +17,24 @@ export type AssetClass = 'crypto' | 'traditional' | 'perp'
 export interface HistoryPoint {
   t: string
   price: number
+  open?: number
+  high?: number
+  low?: number
+  close?: number
+  volume?: number
+}
+
+export interface BookLevel {
+  price: number
+  amount: number
+}
+
+export interface OrderBookSnapshot {
+  exchange: string
+  bids: BookLevel[]
+  asks: BookLevel[]
+  updatedAt: string | null
+  provenance: Provenance
 }
 
 export interface Quote {
@@ -206,11 +224,22 @@ export interface Citation {
   url: string | null
   updatedAt: string | null
   mode: DataMode
+  freshness?: Freshness
 }
 
 export interface CitedText {
   text: string
   citationIds: string[]
+}
+
+export type ResearchRoleId = 'market' | 'news' | 'flows' | 'funding' | 'risk'
+
+export interface RoleNote {
+  id: ResearchRoleId
+  label: string
+  facts: CitedText[]
+  inferences: CitedText[]
+  unknowns: string[]
 }
 
 export interface AiAnswer {
@@ -221,6 +250,8 @@ export interface AiAnswer {
   disclaimer: string
   citations: Citation[]
   provenance: Provenance
+  /** Present when the answer merges more than one research role. */
+  roles?: RoleNote[]
 }
 
 export interface SourceStatus {

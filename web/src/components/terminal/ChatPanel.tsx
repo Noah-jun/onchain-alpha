@@ -2,7 +2,7 @@
 
 import { useState } from 'react'
 import type { AiAnswer } from '@/domain/types'
-import { formatShanghai, modeLabel } from '@/domain/format'
+import { formatShanghai, freshnessLabel, modeLabel } from '@/domain/format'
 import { Meta } from '@/components/terminal/ui'
 import { researchHeaders } from '@/components/terminal/settings'
 
@@ -85,25 +85,61 @@ export function ChatPanel({ context, prompts }: { context: ChatContext; prompts:
 function AnswerView({ answer }: { answer: AiAnswer }) {
   return (
     <div className="space-y-3">
-      <Section title="事实" items={answer.facts.map((item) => item.text)} empty="没有可引用的事实。" />
-      <Section title="推断" items={answer.inferences.map((item) => item.text)} empty="没有单独的推断。" />
+      {answer.roles?.length ? (
+        <div className="space-y-3">
+          {answer.roles.map((role) => (
+            <div key={role.id} className="rounded border border-[#e7e7e4] bg-white p-3">
+              <h3 className="text-xs font-semibold">{role.label}</h3>
+              {role.facts.length ? (
+                <ul className="mt-1 list-disc space-y-1 pl-5 leading-6">
+                  {role.facts.map((item) => (
+                    <li key={item.text}>{item.text}{citeMarks(item.citationIds, answer)}</li>
+                  ))}
+                </ul>
+              ) : <p className="mt-1 text-sm text-neutral-500">{role.unknowns[0] || '暂无数据'}</p>}
+            </div>
+          ))}
+        </div>
+      ) : (
+        <CitedSection title="事实" items={answer.facts} answer={answer} empty="没有可引用的事实。" />
+      )}
+      <CitedSection title="推断" items={answer.inferences} answer={answer} empty="没有单独的推断。" />
       <Section title="未知" items={answer.unknowns} empty="没有额外的未知项。" />
-      <Section title="风险" items={answer.risks} />
+      <Section title={answer.roles?.length ? '限制' : '风险'} items={answer.risks} />
       <div>
         <h3 className="text-xs text-neutral-500">引用</h3>
         {answer.citations.length ? (
-          <ul className="mt-1 space-y-1 text-xs text-neutral-600">
-            {answer.citations.map((citation) => (
+          <ol className="mt-1 list-decimal space-y-1 pl-5 text-xs text-neutral-600">
+            {answer.citations.map((citation, index) => (
               <li key={citation.id}>
-                {citation.title} · {citation.source} · {modeLabel(citation.mode)} · {formatShanghai(citation.updatedAt)}
+                [{index + 1}] {citation.title} · {citation.source} · {citation.freshness === 'stale' ? freshnessLabel(citation.freshness) : modeLabel(citation.mode)} · {formatShanghai(citation.updatedAt)}
                 {citation.url ? <a className="ml-2 underline" href={citation.url} target="_blank" rel="noreferrer">链接</a> : null}
               </li>
             ))}
-          </ul>
+          </ol>
         ) : <p className="mt-1 text-xs text-neutral-500">这条回答没有新的引用。</p>}
       </div>
       <p className="text-xs leading-5 text-neutral-500">{answer.disclaimer}</p>
       <Meta provenance={answer.provenance} />
+    </div>
+  )
+}
+
+function citeMarks(ids: string[], answer: AiAnswer): string {
+  const numbers = ids.map((id) => answer.citations.findIndex((citation) => citation.id === id) + 1).filter((n) => n > 0)
+  if (!numbers.length) return ''
+  return ` [${numbers.join('][')}]`
+}
+
+function CitedSection({ title, items, answer, empty }: { title: string; items: { text: string; citationIds: string[] }[]; answer: AiAnswer; empty?: string }) {
+  return (
+    <div>
+      <h3 className="text-xs text-neutral-500">{title}</h3>
+      {items.length ? (
+        <ul className="mt-1 list-disc space-y-1 pl-5 leading-6">
+          {items.map((item) => <li key={item.text}>{item.text}{citeMarks(item.citationIds, answer)}</li>)}
+        </ul>
+      ) : <p className="mt-1 text-neutral-500">{empty}</p>}
     </div>
   )
 }
